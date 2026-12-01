@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Claude UI 文案 LLM 重译引擎
-只处理「未翻译」+「可疑短译」条目，分批调用本地模型，带占位符校验与断点续传。
+Claude UI 文案 LLM 重译引擎（高并发版）
+只处理「未翻译」+「可疑短译」条目，分批并发调用本地模型，带占位符校验与断点续传。
+
 用法:
   python3 retranslate.py --prepare        # 生成待译清单
   python3 retranslate.py --run            # 执行重译（可中断续跑）
   python3 retranslate.py --apply          # 合并结果到 zh-Hans-final.json
+
+并发/批量可调（也可用环境变量）:
+  --workers N   CLAUDE_ZH_WORKERS   并发请求数（默认 16）
+  --batch   N   CLAUDE_ZH_BATCH     每批条数（默认 40）
+  --rounds  N   CLAUDE_ZH_ROUNDS    失败重试轮数（默认 2）
+  --limit   N                       只译前 N 条（调试用）
 """
 from __future__ import annotations
 import argparse, json, os, re, sys, time
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_paths as P
@@ -23,7 +31,18 @@ DONE = PATCH_DIR / "translate_done.json"
 
 from llm_client import chat
 from llm_parse import parse_objects
-BATCH = 30
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+BATCH = _env_int("CLAUDE_ZH_BATCH", 50)
+WORKERS = _env_int("CLAUDE_ZH_WORKERS", 24)
+ROUNDS = _env_int("CLAUDE_ZH_ROUNDS", 2)
 
 # ---------------- 术语表（注入 prompt） ----------------
 GLOSSARY = """必须遵守的术语表（英文→中文）：
@@ -52,16 +71,20 @@ SYSTEM_PROMPT = f"""你是资深软件 UI 中文本地化专家，为 Claude 桌
 6. 不要翻译品牌/产品名：Claude、Anthropic、Cowork、Chrome、GitHub、MCP、API 等
 7. 不要添加引号、不要解释、不要加"译文："前缀
 
-严格输出 JSON 对象，key 用传入的 id，value 是译文。只输出 JSON，不要其他任何文字。"""
+输出格式（务必严格遵守）：
+- 只输出【一个扁平 JSON 对象】，形如 {{"<传入的id>": "<译文>", ...}}
+- 禁止输出数组；禁止把 id/en 作为字段名；禁止包一层 result/translations
+- 每个传入的 id 都必须出现，一个都不能漏
+- 只输出 JSON，不要任何其他文字"""
 
 # ---------------- 工具函数 ----------------
 PH_RE = re.compile(r"\{[a-zA-Z_][a-zA-Z0-9_]*(?:,[^{}]*)?\}|@\{[a-zA-Z_]+\}")
 TAG_RE = re.compile(r"</?[a-zA-Z][a-zA-Z0-9]*>")
+CJK_RE = re.compile(r"[\u4e00-\u9fa5]")
 
 def placeholders(s: str) -> set:
     """提取简单占位符（非 ICU 复合），用于校验完整性"""
     out = set()
-    # 只提取不带逗号的简单 {var}
     for m in re.finditer(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}", s or ""):
         out.add(m.group(1))
     for m in re.finditer(r"@\{([a-zA-Z_]+)\}", s or ""):
@@ -81,7 +104,6 @@ def needs_work(v: str, en: str) -> bool:
     if has_icu(en):   # ICU 复合结构交给 retranslate_icu.py
         return False
 
-    # ---- 只排除「确实不该翻译」的，其余一律翻译 ----
     e = en.strip()
     # 1) 纯路径 / URL / 协议 / JSON / 命令行参数
     if re.match(r"^(~?/|[A-Za-z]:\\|[\"']\[|[\"'][-]{0,2}[a-z])", e):
@@ -94,17 +116,15 @@ def needs_work(v: str, en: str) -> bool:
     # 3) 纯标识符：X-Header-Name、snake_case、context,repos,issues
     core = PH_RE.sub("", TAG_RE.sub("", e)).strip()
     if not re.search(r"[A-Za-z]{2,}\s+[A-Za-z]{2,}", core):
-        # 单个词：仅当是动作词/常见UI词才译，否则跳过（品牌、标识符）
         return False
     if "/" in core and len(re.findall(r"[A-Za-z]{2,}", core)) <= 3:
         return False
 
-    # 以下都是「该翻译但没译」的情形
     # A. 完全未翻译
     if v.strip() == e:
         return True
     # B. 中文为 0（漏译）
-    if len(re.findall(r"[\u4e00-\u9fa5]", v)) == 0 and len(re.findall(r"[A-Za-z]", v)) >= 8:
+    if len(CJK_RE.findall(v)) == 0 and len(re.findall(r"[A-Za-z]", v)) >= 8:
         return True
     # C. 可疑单字
     if len(v.strip()) == 1 and re.match(r"^[\u4e00-\u9fa5]$", v.strip()):
@@ -116,15 +136,25 @@ def needs_work(v: str, en: str) -> bool:
             return True
     return False
 
+
+def keep_english(en: str) -> bool:
+    """判断「译文等于英文」是否可接受（品牌名/产品名/技术词，保持原文）"""
+    e = (en or "").strip()
+    if not e or CJK_RE.search(e):
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .&/+_#@'’\-]*", e):
+        return False
+    return len(e.split()) <= 3
+
+
 def prepare():
     zh = json.loads(ZH_FILE.read_text(encoding="utf-8"))
     en = json.loads(EN_FILE.read_text(encoding="utf-8"))
     queue = []
-    # 以 en-US 为基准遍历：凡译文为空/等于英文，且值得翻译的，都进队列
     for k, e in en.items():
         v = zh.get(k)
         if not isinstance(v, str) or not v.strip():
-            v = e            # 缺失 → 视为未翻译
+            v = e
         if needs_work(v, e):
             queue.append({"id": k, "en": e.strip()})
     QUEUE.write_text(json.dumps(queue, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -139,18 +169,28 @@ def prepare():
         print(f"  {w:<32} {n}")
     return 0
 
+
 def call_llm(batch: list) -> dict:
     items = [{"id": it["id"], "en": it["en"]} for it in batch]
     content = chat(SYSTEM_PROMPT,
-                   json.dumps(items, ensure_ascii=False, indent=1),
-                   temperature=0.15, timeout=180).strip()
-    # 容错：剥掉可能的 ```json 包裹
+                   json.dumps(items, ensure_ascii=False),   # 紧凑，省 token
+                   temperature=0.15, timeout=300).strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
-    # 模型可能把一批结果拆成多个 JSON 对象，逐个解析并合并
     res = parse_objects(content)
     if not res:
         raise ValueError("模型未返回可解析的 JSON: " + content[:120].replace("\n", " "))
     return res
+
+
+def lookup(res: dict, it: dict):
+    """从模型结果里按 id / en 原文回退匹配译文"""
+    tr = res.get(it["id"])
+    if tr is None:
+        tr = res.get(it["en"].strip())
+    if tr is None:
+        tr = res.get(it["en"])
+    return tr
+
 
 def verify(it: dict, translated: str) -> tuple[bool, str]:
     """校验占位符与 HTML 标签完整性"""
@@ -158,73 +198,105 @@ def verify(it: dict, translated: str) -> tuple[bool, str]:
     t = translated or ""
     if not t.strip():
         return False, "空译文"
-    # 占位符必须一致
     if placeholders(en) != placeholders(t):
         return False, f"占位符不匹配 {placeholders(en)} vs {placeholders(t)}"
-    # HTML 标签必须一致
     if sorted(tags(en)) != sorted(tags(t)):
         return False, "HTML 标签不匹配"
-    # 不能原样返回英文
     if t.strip() == en.strip():
         return False, "未产生翻译"
     return True, "ok"
 
-def run():
+
+def _save(done: dict):
+    DONE.write_text(json.dumps(done, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _worker(batch: list):
+    """线程工作单元：只发请求并解析，不做合并/打印，异常向上抛。"""
+    t = time.time()
+    res = call_llm(batch)
+    return res, time.time() - t
+
+
+def run(limit: int | None = None) -> int:
     if not QUEUE.exists():
         print("✗ 请先运行 --prepare"); return 1
     queue = json.loads(QUEUE.read_text(encoding="utf-8"))
     done = json.loads(DONE.read_text(encoding="utf-8")) if DONE.exists() else {}
 
     todo = [q for q in queue if q["id"] not in done]
-    print(f"总待译: {len(queue)}  已完成: {len(done)}  剩余: {len(todo)}")
+    if limit:
+        todo = todo[:limit]
+    print(f"总待译: {len(queue)}  已完成: {len(done)}  本轮剩余: {len(todo)}")
+    print(f"并发 {WORKERS} · 每批 {BATCH} · 重试 {ROUNDS} 轮")
     if not todo:
         print("全部完成"); return 0
 
-    total = len(todo)
-    ok_cnt = fail_cnt = 0
     t0 = time.time()
+    ok_cnt = skip_cnt = fail_cnt = 0
+    last_save = time.time()
+    round_no = 0
+    pending = todo
+    while pending and round_no < max(1, ROUNDS):
+        round_no += 1
+        batches = [pending[i:i + BATCH] for i in range(0, len(pending), BATCH)]
+        total_b = len(batches)
+        print(f"\n===== 第 {round_no} 轮：{len(pending)} 条 / {total_b} 批 =====", flush=True)
+        done_b = 0
+        with ThreadPoolExecutor(max_workers=max(1, WORKERS)) as ex:
+            futs = {ex.submit(_worker, b): b for b in batches}
+            for fut in as_completed(futs):
+                batch = futs[fut]
+                done_b += 1
+                try:
+                    res, _ = fut.result()
+                except Exception as e:
+                    fail_cnt += len(batch)
+                    print(f"  ✗ 批失败: {type(e).__name__}: {str(e)[:100]}", flush=True)
+                    continue
+                for it in batch:
+                    tr = lookup(res, it)
+                    if tr is None:
+                        fail_cnt += 1
+                        continue
+                    if tr.strip() == it["en"].strip() and keep_english(it["en"]):
+                        # 品牌/技术词保持原文：记为完成，避免反复重试
+                        done[it["id"]] = it["en"]
+                        skip_cnt += 1
+                        continue
+                    good, why = verify(it, tr)
+                    if good:
+                        done[it["id"]] = tr
+                        ok_cnt += 1
+                    else:
+                        fail_cnt += 1
+                        if fail_cnt <= 8:
+                            print(f"  ⚠ {it['id']}: {why} | EN={it['en'][:50]}", flush=True)
+                # 断点续传：定期落盘
+                if time.time() - last_save > 3:
+                    _save(done); last_save = time.time()
 
-    for i in range(0, len(todo), BATCH):
-        batch = todo[i:i+BATCH]
-        idx = i // BATCH + 1
-        nbatch = (len(todo) + BATCH - 1) // BATCH
-        print(f"\n[{idx}/{nbatch}] 批次 {len(batch)} 条 ...", flush=True)
-        try:
-            res = call_llm(batch)
-        except Exception as e:
-            print(f"  ✗ 调用失败: {type(e).__name__}: {str(e)[:120]}")
-            fail_cnt += len(batch)
-            time.sleep(2)
-            continue
+                elapsed = time.time() - t0
+                done_total = ok_cnt + skip_cnt
+                speed = (ok_cnt + skip_cnt + fail_cnt) / elapsed * 60 if elapsed else 0
+                print(f"  [{done_b}/{total_b}] 成功 {ok_cnt} 跳过 {skip_cnt} 失败 {fail_cnt} "
+                      f"| {speed:.0f} 条/分 | 用时 {elapsed:.0f}s", flush=True)
 
-        for it in batch:
-            tr = res.get(it["id"])
-            if tr is None:
-                # 模型偶尔用英文原文当 key，回退匹配
-                tr = res.get(it["en"].strip()) or res.get(it["en"])
-            if tr is None:
-                fail_cnt += 1
-                continue
-            good, why = verify(it, tr)
-            if good:
-                done[it["id"]] = tr
-                ok_cnt += 1
-            else:
-                fail_cnt += 1
-                if fail_cnt <= 5:
-                    print(f"  ⚠ {it['id']}: {why} | EN={it['en'][:50]}")
+        _save(done)
+        pending = [q for q in queue if q["id"] not in done]
+        if limit:
+            pending = pending[:max(0, limit - (ok_cnt + skip_cnt))]
+        if pending:
+            print(f"  第 {round_no} 轮结束，仍剩 {len(pending)} 条待补译", flush=True)
 
-        # 每批保存（断点续传）
-        DONE.write_text(json.dumps(done, ensure_ascii=False, indent=2), encoding="utf-8")
-        elapsed = time.time() - t0
-        speed = (ok_cnt + fail_cnt) / elapsed * 60 if elapsed > 0 else 0
-        print(f"  累计: 成功 {ok_cnt} / 失败 {fail_cnt} | {speed:.0f} 条/分", flush=True)
-
+    _save(done)
+    elapsed = time.time() - t0
     print(f"\n{'='*60}")
-    print(f"完成: 成功 {ok_cnt}, 失败 {fail_cnt}")
+    print(f"完成: 成功 {ok_cnt}, 保持原文 {skip_cnt}, 失败 {fail_cnt} | 总用时 {elapsed:.0f}s")
     print(f"结果: {DONE}")
-    print(f"运行 --apply 合并到翻译文件")
+    print("运行 --apply 合并到翻译文件")
     return 0
+
 
 def apply():
     if not DONE.exists():
@@ -236,10 +308,9 @@ def apply():
     changed = new_keys = 0
     for k, v in done.items():
         if k not in en:
-            continue            # 已不存在的 key 跳过
+            continue
         if zh.get(k) == v:
-            continue            # 无变化
-        # 二次校验（防止损坏）
+            continue
         good, why = verify({"id": k, "en": en.get(k, "")}, v)
         if not good:
             continue
@@ -248,7 +319,6 @@ def apply():
         zh[k] = v
         changed += 1
 
-    # 以最新 en-US 为基座补齐缺失 key（保持英文占位，避免运行时缺 key）
     missing = 0
     for k, e in en.items():
         if k not in zh:
@@ -273,16 +343,28 @@ def apply():
     print(f"已同步应用: {app_zh}")
     return 0
 
+
 def main():
     ap = argparse.ArgumentParser()
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--prepare", action="store_true")
     g.add_argument("--run", action="store_true")
     g.add_argument("--apply", action="store_true")
+    ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--batch", type=int, default=None)
+    ap.add_argument("--rounds", type=int, default=None)
+    ap.add_argument("--limit", type=int, default=None)
     args = ap.parse_args()
+
+    global WORKERS, BATCH, ROUNDS
+    if args.workers: WORKERS = args.workers
+    if args.batch: BATCH = args.batch
+    if args.rounds is not None: ROUNDS = args.rounds
+
     if args.prepare: return prepare()
-    if args.run: return run()
+    if args.run: return run(limit=args.limit)
     if args.apply: return apply()
+
 
 if __name__ == "__main__":
     sys.exit(main())

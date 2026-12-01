@@ -111,6 +111,28 @@ Claude 4.42xx 起把前端资源从松散目录 `Resources/ion-dist/` 收进了
 7. `zh_patch.py pack` — 重新打包 + 更新 Info.plist hash + 更新整表摘要 + 重签
 8. 重启 Claude 并打印校验结果与覆盖率
 
+## 翻译引擎性能（高并发）
+
+`retranslate.py` / `retranslate_icu.py` 默认把待译条目切成小批**并发**请求本地模型，
+并做了三处关键优化：
+
+- **并发流水线**：`--workers`（默认 24）多批同时发，彻底吃满模型端点的并发能力
+- **鲁棒解析**：`llm_parse.py` 兼容模型返回扁平字典 / `[{id,en}]` 数组 / 嵌套容器等多种形态，
+  避免整批因格式退化而丢失（旧版遇数组会 0 命中）
+- **自动补译 + 断点续传**：`--rounds`（默认 2）轮自动重试漏译/校验失败条目；每 3 秒落盘
+
+实测（DeepSeek-v4.1-flash 本地网关，4658 条）：**约 34–50 条/分 → 2000–3000 条/分**，
+整表补译从近 2 小时压到 1 分钟级。
+
+| 参数 | 环境变量 | 默认 | 说明 |
+|---|---|---|---|
+| `--workers` | `CLAUDE_ZH_WORKERS` | 24 | 并发请求数（端点扛得住可加到 32+） |
+| `--batch` | `CLAUDE_ZH_BATCH` | 50 | 每批条数 |
+| `--rounds` | `CLAUDE_ZH_ROUNDS` | 2 | 失败重试轮数 |
+| `--limit` | — | — | 只译前 N 条（调试） |
+
+ICU 引擎对应 `CLAUDE_ZH_ICU_WORKERS` / `CLAUDE_ZH_ICU_BATCH` / `CLAUDE_ZH_ICU_ROUNDS`。
+
 ## 单独使用的工具
 
 ```bash
